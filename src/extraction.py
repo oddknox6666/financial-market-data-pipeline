@@ -8,6 +8,7 @@ import math
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 import random
+from dateutil import parser
 
 
 def load_api_key() -> str:
@@ -110,53 +111,63 @@ def parse_retry_after(header_value: str | None) -> float | None:
     except (ValueError, IndexError, TypeError):
         return None
 
+# exponential backoff calculation
+def exponential_backoff(iterator: int) -> float: 
+        base_delay = 1
+        # max_delay becomes very useful as i grows to larger and larger ints, even just i=7 produces a 128s delay
+        max_delay = 30
+        backoff = min(max_delay, base_delay * (2 ** iterator))
+        retry_after = random.uniform(0, backoff)
+        return retry_after
 
 # successfully construct and send a GET request
 def get_request(url: str, params: dict[str, str], headers: dict[str, str], limiter: RateLimiter, timeout: float = 10.0) -> requests.Response:
     max_attempts = 3
     # the GET request
-    try:
-        for i in range(max_attempts):
-            # enforcing our request budget
-            limiter.enforce_rate_limit()
-
+    for i in range(max_attempts):
+        # enforcing request budget
+        limiter.enforce_rate_limit()
+        try:
             # send get request
             requestObject = requests.get(url, params=params, headers=headers,timeout=timeout)
-
-            # return response object if successful
-            if requestObject.status_code == 200: 
-                return requestObject   
-
-            # stop retrying certain 4xx/5xx and if on final attempt, if not, pull the wait time with 'get' {retry-after:time}
-            elif requestObject.status_code in (429, 500, 502, 503, 504):
-                if i == max_attempts -1:
-                    return requestObject
-                
-                # retrieve and parse retry-after datetime header
-                retry_after = parse_retry_after(requestObject.headers.get("Retry-After"))
-
-                # if a numeric value, pause execution for that specified time, else, pause for my custom fallback time
-                if retry_after is not None: 
-                    retry_after = retry_after
-                
-                else: 
-                    # comment goes here
-                    base_delay = 1
-                    # max_delay becomes very useful as i grows to larger and larger ints, even just 7 produces a 128s delay
-                    max_delay = 30
-                    backoff = min(max_delay, base_delay * (2 ** i))
-                    retry_after = random.uniform(0, backoff)
-
-                #pause execution for specified time   
-                time.sleep(retry_after)
-
+        except requests.exceptions.ConnectionError as c:
+            if i != max_attempts-1: 
+                time.sleep(exponential_backoff(i))
             else: 
-                return requestObject
+                raise ConnectionError(f"Internet connection failed: {c}") from c
+            continue 
+        except requests.exceptions.Timeout as t:
+            if i != max_attempts-1:
+                time.sleep(exponential_backoff(i))
+            else:
+                raise TimeoutError(f"Request timed out: {t}") from t
+            continue 
+        
+        # return response object if successful
+        if requestObject.status_code == 200: 
+            return requestObject   
 
-    except requests.exceptions.ConnectionError as c:
-        raise ConnectionError(f"Internet connection failed: {c}") from c
-    except requests.exceptions.Timeout as t:
-        raise TimeoutError(f"Request timed out: {t}") from t
+        # stop retrying certain 4xx/5xx and if on final attempt, if not, pull the wait time with 'get' {retry-after:time}
+        elif requestObject.status_code in (429, 500, 502, 503, 504):
+            if i == max_attempts -1:
+                return requestObject
+            
+            # retrieve and parse retry-after datetime header
+            retry_after = parse_retry_after(requestObject.headers.get("Retry-After"))
+
+            #reject excessively long wait times and raise a ValueError
+            if retry_after is not None and retry_after > 120: 
+                raise ValueError(f'Retry-after wait time exceeds 120 seconds. It is: {retry_after} seconds.')
+
+            # if a numeric value, pause execution for that specified time, else, pause for custom fallback time
+            if retry_after is None: 
+                retry_after = exponential_backoff(i)
+
+            # pause execution for specified time  
+            time.sleep(retry_after)
+
+        else: 
+            return requestObject
 
 #verify response and deserialize json
 def verify_response(response: requests.Response) -> dict[str,Any]:
@@ -174,27 +185,100 @@ def verify_response(response: requests.Response) -> dict[str,Any]:
         return data
     else:
         raise ValueError(f"Expected a JSON dictionary, received {type(data).__name__}")
+    
+## INPUT VALIDATION HELPERS
+
+def validate_ticker(ticker_symbol: str) -> str:
+    if type(ticker_symbol) is not str: 
+        raise TypeError("Ticker symbol must be a string")
+    # whitespace in ticker
+    ws_in_ticker = any(t.isspace() for t in ticker_symbol)
+    if not ticker_symbol or ws_in_ticker:
+        raise ValueError("Ticker symbol can't be empty or contain any spaces")
+    return ticker_symbol
+
+def validate_positive_int(value: int) -> int:
+    if type(value) is not int:
+        raise TypeError("Value must be an integer")
+    if value <= 0: 
+        raise ValueError("Value must be greater than zero")
+    return value
+
+def validate_date(date: str) -> datetime: 
+    if type(date) is not str: 
+        raise TypeError("Date must be input as a string")
+    
+    try: 
+        parsed_date = datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        raise ValueError("Date must be a valid calendar date in YYYY-MM-DD format")
+    if date != parsed_date.strftime("%Y-%m-%d"): 
+        raise ValueError("Date must use zero-padded YYYY-MM-DD format")
+    
+    return parsed_date
+
+def validate_daterange(start_date: str, end_date: str) -> None:
+    start = validate_date(start_date) 
+    end = validate_date(end_date)
+    if start > end: 
+        raise ValueError("Start date input exceeds end date input")
+
+def validate_timespan(timespan: str) -> str:
+    valid_timespans = ["second", "minute", "hour", "day", "week", "month", "quarter", "year"]
+    if type(timespan) is not str:
+        raise TypeError("Timespan must be a string")
+    if timespan not in valid_timespans:
+        raise ValueError("Timespan must be second, minute, hour, day, week, month, quarter, year")
+    return timespan
+
+def validate_sort(sort_val: str) -> str:  
+    if type(sort_val) is not str:
+        raise TypeError("Sort value must be a string")
+    if sort_val not in ("asc", "desc"):
+        raise ValueError("Sort value must be asc or desc")
+    
+    return sort_val
+
+def validate_bool(bool_val: bool) -> bool:
+    if type(bool_val) is not bool: 
+        raise TypeError("Bool value must be True of False")
+    return bool_val
 
 
+# using the above helpers we: load the API key, build a complete get request, and return a valid response dictionary
+def fetch_market_bars(ticker: str, multiplier: int, timespan: str, start_date: str, end_date: str, limiter: RateLimiter, adjusted: bool = True, sort: str = "asc") -> dict[str, Any]:
+    
+    # valid timespans, multipliers, and date format checks
+    ticker = validate_ticker(ticker)
+    multiplier = validate_positive_int(multiplier)
+    timespan = validate_timespan(timespan)
+    validate_daterange(start_date, end_date)
+    sort = validate_sort(sort)
+    adjusted = validate_bool(adjusted)
+    
+    api_key = load_api_key()
+    url = build_url("custom_bars", ticker=ticker, multiplier=multiplier,timespan=timespan,start_date=start_date,end_date=end_date)
+    header = build_headers(api_key)
+    params = build_params(adjusted=str(adjusted).lower(), sort=sort)
+    response = get_request(url, params, header, limiter, 10.0)
+    data = verify_response(response)
 
+    return data
 
+def fetch_grouped_daily(date: str, limiter: RateLimiter, adjusted: bool = True, include_otc: bool = False) -> dict[str, Any]:
+    
+    validate_date(date)
+    adjusted = validate_bool(adjusted)
+    include_otc = validate_bool(include_otc)
 
+    api_key = load_api_key()
+    url = build_url("grouped_daily", date=date)
+    header = build_headers(api_key)
+    params = build_params(adjusted=str(adjusted).lower(), include_otc=str(include_otc).lower())
+    response = get_request(url, params, header, limiter, 10.0)
+    data = verify_response(response)
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    return data
 
 # started this module on 20NOV
 
