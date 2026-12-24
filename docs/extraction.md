@@ -58,7 +58,7 @@ Deserialize JSON responses
 
 ### 3.3 Reference Ticker Endpoints - Planned
 
-### 3.3 Shared Configuration
+### 3.4 Shared Configuration
 
 - API credential
 - Request timeout
